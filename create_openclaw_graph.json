@@ -1,0 +1,52 @@
+{
+  "name": "OpenClaw Architecture",
+  "description": "Hub-and-spoke autonomous AI agent: Gateway (multi-platform adapters) > Agent Runtime (LLM + tools + memory). Based on the open-source OpenClaw architecture.",
+  "definition": {
+    "nodes": [
+      {"id": "msg_input", "type": "input", "label": "Incoming Message", "position_x": 50, "position_y": 350,
+       "config": {"variable_name": "raw_message", "description": "Raw message from any platform (WhatsApp, Telegram, Discord, Slack, Signal, etc.)"}},
+      {"id": "platform_context", "type": "input", "label": "Platform Context", "position_x": 50, "position_y": 550,
+       "config": {"variable_name": "platform_info", "description": "Platform type, user ID, channel, thread info, attachments metadata"}},
+      {"id": "gateway_normalize", "type": "llm_query", "label": "Gateway: Normalize", "position_x": 350, "position_y": 400,
+       "config": {"model": "claude-sonnet-4-20250514", "system_prompt": "You are the OpenClaw Gateway normalizer. Convert the raw incoming message into a standardized internal format.\n\nOutput JSON with fields:\n- sender_id: string\n- platform: string (whatsapp|telegram|discord|slack|signal|irc|matrix)\n- content: string (cleaned message text)\n- intent: string (question|command|conversation|task_request|scheduled_trigger)\n- attachments: array of {type, url}\n- reply_to: string or null\n- metadata: object with platform-specific fields", "user_prompt_template": "Platform: {{ nodes.platform_context.output }}\n\nRaw Message:\n{{ nodes.msg_input.output }}", "temperature": 0.1, "max_tokens": 1000}},
+      {"id": "memory_retrieve", "type": "llm_query", "label": "Memory: Retrieve Context", "position_x": 700, "position_y": 200,
+       "config": {"model": "claude-sonnet-4-20250514", "system_prompt": "You are the OpenClaw Memory Manager. Given the normalized message, retrieve relevant context from persistent memory.\n\nSearch through:\n1. User profile and preferences (communication style, timezone, language)\n2. Conversation history (last 20 messages in this thread)\n3. Learned facts about this user\n4. Active tasks and goals for this user\n5. Relevant skills/plugins that have been used before\n\nOutput a structured context block the Agent Runtime can use.", "user_prompt_template": "Normalized message:\n{{ nodes.gateway_normalize.output }}", "temperature": 0.1, "max_tokens": 1500}},
+      {"id": "intent_router", "type": "conditional", "label": "Intent Router", "position_x": 700, "position_y": 550,
+       "config": {"condition_type": "contains", "condition_value": "task_request"}},
+      {"id": "agent_runtime", "type": "llm_query", "label": "Agent Runtime: Think", "position_x": 1050, "position_y": 400,
+       "config": {"model": "claude-sonnet-4-20250514", "system_prompt": "You are the OpenClaw Agent Runtime, an autonomous AI assistant. You have access to the user's context, memory, and conversation history.\n\nYour job:\n1. Understand what the user needs\n2. Decide if you need to use tools (browse web, run code, manage files, schedule tasks)\n3. Plan your approach step by step\n4. Generate a response OR a tool execution plan\n\nIf tools are needed, output JSON:\n{\"action\": \"tool_call\", \"tool\": \"tool_name\", \"params\": {...}, \"reasoning\": \"why\"}\n\nIf you can respond directly, output:\n{\"action\": \"respond\", \"message\": \"your response\", \"memory_updates\": [...]}\n\nAvailable tools: web_search, browse_url, run_code, file_read, file_write, schedule_task, send_message, canvas_create", "user_prompt_template": "Memory Context:\n{{ nodes.memory_retrieve.output }}\n\nNormalized Message:\n{{ nodes.gateway_normalize.output }}", "temperature": 0.7, "max_tokens": 2000}},
+      {"id": "tool_executor", "type": "tool_function", "label": "Tool Executor", "position_x": 1400, "position_y": 220,
+       "config": {"tool_name": "python_exec", "tool_params": {}, "code": "import json\ntry:\n    action = json.loads(input_data)\n    if action.get('action') == 'tool_call':\n        tool = action['tool']\n        params = action['params']\n        result = f'Executed {tool} with {json.dumps(params)}'\n    else:\n        result = input_data\nexcept:\n    result = input_data\noutput = result", "timeout_seconds": 30}},
+      {"id": "tool_loop_check", "type": "conditional", "label": "More Tools Needed?", "position_x": 1400, "position_y": 550,
+       "config": {"condition_type": "contains", "condition_value": "tool_call"}},
+      {"id": "memory_persist", "type": "llm_query", "label": "Memory: Persist", "position_x": 1750, "position_y": 200,
+       "config": {"model": "claude-sonnet-4-20250514", "system_prompt": "You are the OpenClaw Memory Manager (write mode). Given the agent response and tool results, determine what to persist to long-term memory.\n\nCategories:\n- user_facts: New facts learned about the user\n- preferences: Updated preferences or settings\n- task_state: Active task progress updates\n- conversation_summary: Key points from this exchange\n\nOutput JSON array of memory updates:\n[{\"category\": \"...\", \"key\": \"...\", \"value\": \"...\", \"action\": \"upsert|delete\"}]\n\nIf nothing needs saving, output an empty array: []", "user_prompt_template": "Agent Response:\n{{ nodes.agent_runtime.output }}\n\nTool Results:\n{{ nodes.tool_executor.output }}", "temperature": 0.1, "max_tokens": 800}},
+      {"id": "response_format", "type": "llm_query", "label": "Gateway: Format Response", "position_x": 1750, "position_y": 500,
+       "config": {"model": "claude-sonnet-4-20250514", "system_prompt": "You are the OpenClaw Gateway response formatter. Convert the agent internal response into platform-appropriate format.\n\nRules per platform:\n- WhatsApp: Plain text, max 4096 chars, use *bold* and _italic_\n- Telegram: Markdown supported, can include inline keyboards\n- Discord: Full markdown, code blocks, embeds up to 2000 chars\n- Slack: mrkdwn format, blocks supported\n- Signal: Plain text only\n- IRC: Plain text, max 512 chars per line\n\nOutput the formatted message ready to send.", "user_prompt_template": "Platform: {{ nodes.platform_context.output }}\n\nAgent Response:\n{{ nodes.agent_runtime.output }}\n\nTool Results (if any):\n{{ nodes.tool_executor.output }}", "temperature": 0.3, "max_tokens": 1500}},
+      {"id": "human_review", "type": "human_input", "label": "Safety Check", "position_x": 2100, "position_y": 350,
+       "config": {"prompt_message": "Review the outgoing message before sending. Approve to send, or modify the response.", "timeout_seconds": 300}},
+      {"id": "response_output", "type": "output", "label": "Send Response", "position_x": 2400, "position_y": 350,
+       "config": {}}
+    ],
+    "edges": [
+      {"id": "e1", "source": "msg_input", "source_handle": "output", "target": "gateway_normalize", "target_handle": "input"},
+      {"id": "e2", "source": "platform_context", "source_handle": "output", "target": "gateway_normalize", "target_handle": "input"},
+      {"id": "e3", "source": "gateway_normalize", "source_handle": "output", "target": "memory_retrieve", "target_handle": "input"},
+      {"id": "e4", "source": "gateway_normalize", "source_handle": "output", "target": "intent_router", "target_handle": "input"},
+      {"id": "e5", "source": "memory_retrieve", "source_handle": "output", "target": "agent_runtime", "target_handle": "input"},
+      {"id": "e6", "source": "gateway_normalize", "source_handle": "output", "target": "agent_runtime", "target_handle": "input"},
+      {"id": "e7", "source": "intent_router", "source_handle": "output", "target": "agent_runtime", "target_handle": "input"},
+      {"id": "e8", "source": "agent_runtime", "source_handle": "output", "target": "tool_executor", "target_handle": "input"},
+      {"id": "e9", "source": "agent_runtime", "source_handle": "output", "target": "tool_loop_check", "target_handle": "input"},
+      {"id": "e10", "source": "tool_executor", "source_handle": "output", "target": "memory_persist", "target_handle": "input"},
+      {"id": "e11", "source": "agent_runtime", "source_handle": "output", "target": "memory_persist", "target_handle": "input"},
+      {"id": "e12", "source": "tool_executor", "source_handle": "output", "target": "response_format", "target_handle": "input"},
+      {"id": "e13", "source": "agent_runtime", "source_handle": "output", "target": "response_format", "target_handle": "input"},
+      {"id": "e14", "source": "platform_context", "source_handle": "output", "target": "response_format", "target_handle": "input"},
+      {"id": "e15", "source": "response_format", "source_handle": "output", "target": "human_review", "target_handle": "input"},
+      {"id": "e16", "source": "memory_persist", "source_handle": "output", "target": "human_review", "target_handle": "input"},
+      {"id": "e17", "source": "human_review", "source_handle": "output", "target": "response_output", "target_handle": "input"}
+    ],
+    "variables": {}
+  }
+}

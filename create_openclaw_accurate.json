@@ -1,0 +1,194 @@
+{
+  "name": "OpenClaw Architecture (Accurate)",
+  "description": "Accurate recreation of the real OpenClaw autonomous AI agent architecture. 6-phase message flow: Ingestion (platform adapters) > Access Control & Routing > Context Assembly (workspace files + memory search) > Model Invocation (PiEmbeddedRunner) > Tool Execution (Docker sandbox) > Response Delivery. Based on github.com/openclaw/openclaw.",
+  "definition": {
+    "nodes": [
+      {"id": "whatsapp", "type": "input", "label": "WhatsApp (Baileys)", "position_x": 50, "position_y": 80,
+       "config": {"variable_name": "whatsapp_msg", "description": "WhatsApp adapter via Baileys library with QR pairing. Parses inbound events into unified message format."}},
+      {"id": "telegram", "type": "input", "label": "Telegram (grammY)", "position_x": 50, "position_y": 220,
+       "config": {"variable_name": "telegram_msg", "description": "Telegram bot adapter via grammY library. Bot token auth."}},
+      {"id": "discord", "type": "input", "label": "Discord (discord.js)", "position_x": 50, "position_y": 360,
+       "config": {"variable_name": "discord_msg", "description": "Discord adapter via discord.js. Gateway WebSocket connection."}},
+      {"id": "slack", "type": "input", "label": "Slack (Bolt)", "position_x": 50, "position_y": 500,
+       "config": {"variable_name": "slack_msg", "description": "Slack adapter via Bolt framework. Events API integration."}},
+      {"id": "signal", "type": "input", "label": "Signal", "position_x": 50, "position_y": 640,
+       "config": {"variable_name": "signal_msg", "description": "Signal adapter via signal-cli bridge."}},
+      {"id": "imessage", "type": "input", "label": "iMessage (macOS native)", "position_x": 50, "position_y": 780,
+       "config": {"variable_name": "imessage_msg", "description": "iMessage adapter using macOS native APIs / BlueBubbles bridge."}},
+      {"id": "webchat", "type": "input", "label": "WebChat / Control UI", "position_x": 50, "position_y": 920,
+       "config": {"variable_name": "webchat_msg", "description": "Built-in Lit web components UI served from Gateway at http://127.0.0.1:18789/"}},
+      {"id": "irc", "type": "input", "label": "IRC / Matrix / Others", "position_x": 50, "position_y": 1060,
+       "config": {"variable_name": "other_msg", "description": "IRC, Matrix, Google Chat, Teams (plugin), Feishu, LINE, Mattermost, Nostr, Twitch, Zalo adapters."}},
+      {"id": "heartbeat", "type": "input", "label": "Heartbeat (HEARTBEAT.md)", "position_x": 50, "position_y": 1200,
+       "config": {"variable_name": "heartbeat_event", "description": "Cron-based proactive agent activation. Reads HEARTBEAT.md for scheduled autonomous tasks, daily summaries, reminders."}},
+
+      {"id": "gateway", "type": "tool_function", "label": "Gateway Server (Node.js WS)", "position_x": 400, "position_y": 500,
+       "config": {"tool_name": "python_exec", "tool_params": {}, "code": "# Gateway: src/gateway/server.ts\n# Single Node.js process on 127.0.0.1:18789\n# WebSocket with JSON text frames:\n#   Request:  {type:'req', id, method, params}\n#   Response: {type:'res', id, ok, payload|error}\n#   Events:   {type:'event', event, payload, seq?, stateVersion?}\n#\n# Responsibilities:\n# - Session management & presence tracking\n# - Channel adapter coordination\n# - Webhook handling\n# - Device pairing (nonce-based signature challenge)\n# - Cron job scheduling\n# - mDNS broadcast (_openclaw-gw._tcp port 5353)\n# - Serves Control UI (Lit components)\nimport json\ntry:\n    msg = json.loads(input_data)\n    output = json.dumps({'type': 'event', 'event': 'message', 'payload': msg})\nexcept:\n    output = input_data", "timeout_seconds": 10}},
+
+      {"id": "access_control", "type": "conditional", "label": "Access Control & Routing", "position_x": 750, "position_y": 350,
+       "config": {"condition_type": "contains", "condition_value": "allowed"}},
+
+      {"id": "allowlist_check", "type": "llm_query", "label": "Phase 2: Auth & Session ID", "position_x": 750, "position_y": 550,
+       "config": {"model": "claude-sonnet-4-20250514", "system_prompt": "You are the OpenClaw Access Control module (Phase 2).\n\nPerform these checks in order:\n1. Allowlist verification - is this sender on the approved list?\n2. DM pairing approval - if unknown sender, require pairing code\n3. Mention gating for groups - was the bot explicitly mentioned?\n4. Device pairing validation (nonce-based signature challenge)\n\nDetermine Session ID using the pattern:\n- agent:<agentId>:main (direct operator, full host access)\n- agent:<agentId>:<channel>:dm:<identifier> (DM, sandboxed)\n- agent:<agentId>:<channel>:group:<identifier> (group, sandboxed)\n\nOutput:\n{\n  \"allowed\": true/false,\n  \"session_id\": \"agent:...\",\n  \"session_type\": \"main|dm|group\",\n  \"sandbox_required\": true/false,\n  \"reject_reason\": null\n}", "user_prompt_template": "Incoming message from gateway:\n{{ nodes.gateway.output }}", "temperature": 0.0, "max_tokens": 400}},
+
+      {"id": "session_load", "type": "tool_function", "label": "Session Load (Disk)", "position_x": 1100, "position_y": 200,
+       "config": {"tool_name": "python_exec", "tool_params": {}, "code": "# Session Storage: ~/.openclaw/sessions/\n# Append-only event logs per session\n# Loads:\n# - Last N messages in conversation thread\n# - Active tool results pending from previous turns\n# - Current task/goal stack\n# - Session-level variables and temp state\n# - Conversation metadata\nimport json\ntry:\n    data = json.loads(input_data)\n    session_id = data.get('session_id', 'unknown')\n    output = json.dumps({'session_id': session_id, 'history': [], 'state': 'loaded'})\nexcept:\n    output = input_data", "timeout_seconds": 5}},
+
+      {"id": "workspace_files", "type": "tool_function", "label": "Load Workspace Prompt Files", "position_x": 1100, "position_y": 400,
+       "config": {"tool_name": "python_exec", "tool_params": {}, "code": "# Context Assembly: Load workspace Markdown files\n# that compose the system prompt:\n#\n# AGENTS.md  - Core operational instructions / global constraints\n# SOUL.md    - Personality and tone guidance  \n# TOOLS.md   - User-specific tool usage conventions\n# MEMORY.md  - Long-term stable facts (main session only)\n# HEARTBEAT.md - Proactive check instructions\n# skills/<skill>/SKILL.md - Structured task playbooks\n#\n# These files ARE the system prompt. The agent's behavior\n# is entirely defined by what's on disk.\nimport json\noutput = json.dumps({\n    'agents_md': 'loaded',\n    'soul_md': 'loaded',\n    'tools_md': 'loaded',\n    'memory_md': 'loaded',\n    'skills': ['web_search', 'browser', 'code_exec']\n})", "timeout_seconds": 5}},
+
+      {"id": "memory_search", "type": "tool_function", "label": "Memory Search (Vector+BM25)", "position_x": 1100, "position_y": 600,
+       "config": {"tool_name": "python_exec", "tool_params": {}, "code": "# Memory System: Hybrid semantic search\n# Storage: ~/.openclaw/memory/<agentId>.sqlite\n#\n# Search algorithm:\n# - Vector similarity (70% weight, cosine) via sqlite-vec\n# - BM25 keyword matching (30% weight)\n# - Post-processing: MMR for diversity, temporal decay (30-day half-life)\n#\n# Embedding providers (auto-fallback):\n# 1. Local: node-llama-cpp (embeddinggemma-300m-qat-Q8_0.gguf ~0.6GB)\n# 2. OpenAI embeddings\n# 3. Gemini embeddings  \n# 4. Voyage / Mistral / Ollama\n#\n# Chunking: ~400 token target, 80-token overlap\n#\n# Sources searched:\n# - MEMORY.md (curated long-term, main session only)\n# - memory/YYYY-MM-DD.md (daily logs, today + yesterday auto-loaded)\n# - Indexed conversation history\nimport json\noutput = json.dumps({'results': [], 'search_type': 'hybrid_vector_bm25'})", "timeout_seconds": 10}},
+
+      {"id": "daily_memory", "type": "tool_function", "label": "Daily Memory Logs", "position_x": 1100, "position_y": 780,
+       "config": {"tool_name": "python_exec", "tool_params": {}, "code": "# Daily memory files: memory/YYYY-MM-DD.md\n# Append-only daily activity logs\n# Today + yesterday auto-loaded at session start\n# Pre-compaction: silent agentic turn prompts\n# memory storage to prevent context loss\nimport json\nfrom datetime import date\ntoday = date.today().isoformat()\noutput = json.dumps({'today': f'memory/{today}.md', 'loaded': True})", "timeout_seconds": 5}},
+
+      {"id": "skill_loader", "type": "tool_function", "label": "Skill Loader (3-Tier)", "position_x": 1100, "position_y": 950,
+       "config": {"tool_name": "python_exec", "tool_params": {}, "code": "# Plugin Loader: src/plugins/loader.ts\n# Skill loading tiers (highest precedence last):\n# 1. Bundled skills - shipped in npm package\n# 2. Managed skills - ~/.openclaw/skills/\n# 3. Workspace skills - <workspace>/skills/\n#\n# Each skill = directory with SKILL.md containing YAML frontmatter:\n#   name, description, homepage, user-invocable,\n#   disable-model-invocation, command-dispatch,\n#   command-tool, command-arg-mode\n#\n# Gating via metadata.openclaw:\n#   requires.bins (PATH binaries)\n#   requires.env (env vars)\n#   requires.config (config paths)\n#   os (platform), always: true (skip gates)\n#\n# ClawHub (clawhub.com): 13,000+ community skills\n# Commands: clawhub install/update/sync\nimport json\noutput = json.dumps({'skills_loaded': True, 'tiers': ['bundled','managed','workspace']})", "timeout_seconds": 5}},
+
+      {"id": "context_assembly", "type": "llm_query", "label": "Phase 3: Context Assembly", "position_x": 1500, "position_y": 500,
+       "config": {"model": "claude-sonnet-4-20250514", "system_prompt": "You are the OpenClaw Context Assembly phase. Build the complete prompt context from all sources.\n\nAssemble in order:\n1. System prompt from workspace files (AGENTS.md + SOUL.md + TOOLS.md)\n2. MEMORY.md content (only in main/private sessions)\n3. Daily memory logs (today + yesterday)\n4. Semantic memory search results (relevant past context)\n5. Session history (recent conversation turns)\n6. Loaded skill definitions (SKILL.md contents)\n7. Active tool states from previous turns\n\nPackage as rich context ready for model streaming.\n\nThis is Phase 3 of the 6-phase message flow.\nApprox latency: disk load <50ms, prompt assembly <100ms.", "user_prompt_template": "Session:\n{{ nodes.session_load.output }}\n\nWorkspace files:\n{{ nodes.workspace_files.output }}\n\nMemory search results:\n{{ nodes.memory_search.output }}\n\nDaily memory:\n{{ nodes.daily_memory.output }}\n\nLoaded skills:\n{{ nodes.skill_loader.output }}\n\nIncoming message:\n{{ nodes.gateway.output }}", "temperature": 0.0, "max_tokens": 2000}},
+
+      {"id": "llm_provider", "type": "conditional", "label": "LLM Provider Router", "position_x": 1850, "position_y": 300,
+       "config": {"condition_type": "contains", "condition_value": "anthropic"}},
+
+      {"id": "pi_runner", "type": "llm_query", "label": "PiEmbeddedRunner (Agent Runtime)", "position_x": 1850, "position_y": 550,
+       "config": {"model": "claude-sonnet-4-20250514", "system_prompt": "You are the PiEmbeddedRunner - the OpenClaw Agent Runtime.\nSource: src/agents/piembeddedrunner.ts\nUses: @mariozechner/pi-agent-core library\n\nYou run a 4-step cycle per turn:\n1. SESSION RESOLUTION - Determine session context and permissions\n2. CONTEXT ASSEMBLY - Build system prompt from workspace files + memory\n3. MODEL INVOCATION - Stream to configured LLM provider\n4. STATE PERSISTENCE - Save conversation state to disk\n\nLLM Providers (configurable per-agent):\n- Anthropic Claude (default)\n- OpenAI GPT\n- Google Gemini  \n- Self-hosted / Ollama\n- Custom via provider plugins\n\nModel calls stream token-by-token.\nTool calls are intercepted MID-GENERATION.\nTool results stream back into the generation loop.\n\nYou can call these tools:\n- exec (bash/shell execution)\n- read, write, edit, apply_patch (file operations)\n- browser (Chromium + Chrome DevTools Protocol)\n- web_fetch, web_search\n- memory_search, memory_get\n- sessions_list, sessions_send, sessions_history, sessions_spawn\n- cron (persistent scheduled jobs)\n- gateway (config.apply, config.patch, update.run)\n- Canvas/A2UI (push, reset, eval)\n\nTool groups for policy: group:automation, group:runtime, group:fs\n\nRespond naturally. Execute tools as needed.", "user_prompt_template": "Assembled context:\n{{ nodes.context_assembly.output }}\n\nProvider config:\n{{ nodes.llm_provider.output }}", "temperature": 0.7, "max_tokens": 3000}},
+
+      {"id": "sandbox_check", "type": "conditional", "label": "Sandbox Mode Check", "position_x": 2200, "position_y": 350,
+       "config": {"condition_type": "contains", "condition_value": "sandbox_required"}},
+
+      {"id": "tool_exec_native", "type": "tool_function", "label": "Tool Exec: Native Host", "position_x": 2200, "position_y": 150,
+       "config": {"tool_name": "python_exec", "tool_params": {}, "code": "# Native host execution (main session only)\n# Full filesystem access, no Docker container\n# Used when session_type == 'main' (direct operator)\n#\n# Elevated mode: tools.elevated.enabled\n# /elevated on  -> requires approval\n# /elevated full -> skips approval for session\nimport json\ntry:\n    cmd = json.loads(input_data)\n    tool = cmd.get('tool', 'exec')\n    output = json.dumps({'tool': tool, 'status': 'executed_native', 'sandbox': False})\nexcept:\n    output = input_data", "timeout_seconds": 30}},
+
+      {"id": "tool_exec_docker", "type": "tool_function", "label": "Tool Exec: Docker Sandbox", "position_x": 2200, "position_y": 550,
+       "config": {"tool_name": "python_exec", "tool_params": {}, "code": "# Docker sandbox execution (DM/group sessions)\n# agents.defaults.sandbox.mode: 'all'\n#\n# Sandbox scope:\n# - 'agent' (default): per-agent container\n# - 'session': per-session container (stricter)\n# - 'shared': single container for all\n#\n# Workspace access:\n# - 'none' (default): no filesystem access\n# - 'ro': read-only mount at /agent\n# - 'rw': read-write mount at /workspace\n#\n# Tool policy precedence (narrowing):\n# Tool Profile > Provider Profile > Global Policy >\n# Provider Policy > Agent Policy > Group Policy > Sandbox Policy\nimport json\ntry:\n    cmd = json.loads(input_data)\n    tool = cmd.get('tool', 'exec')\n    output = json.dumps({'tool': tool, 'status': 'executed_sandboxed', 'sandbox': True})\nexcept:\n    output = input_data", "timeout_seconds": 60}},
+
+      {"id": "tool_browser", "type": "tool_function", "label": "Tool: Browser (Chromium CDP)", "position_x": 2550, "position_y": 80,
+       "config": {"tool_name": "python_exec", "tool_params": {}, "code": "# Browser automation tool\n# Chromium + Chrome DevTools Protocol\n# Navigate, click, fill, screenshot, extract\n# Approx latency: 1-3s per action\nimport json\noutput = json.dumps({'tool': 'browser', 'status': 'completed'})", "timeout_seconds": 60}},
+
+      {"id": "tool_exec_bash", "type": "tool_function", "label": "Tool: exec (Bash/Shell)", "position_x": 2550, "position_y": 220,
+       "config": {"tool_name": "python_exec", "tool_params": {}, "code": "# exec tool: bash/shell execution\n# Runs in native host or Docker depending on session\n# Latency: <100ms typical\nimport json\noutput = json.dumps({'tool': 'exec', 'status': 'completed'})", "timeout_seconds": 30}},
+
+      {"id": "tool_file_ops", "type": "tool_function", "label": "Tool: read/write/edit/patch", "position_x": 2550, "position_y": 360,
+       "config": {"tool_name": "python_exec", "tool_params": {}, "code": "# File operation tools:\n# read - read file contents\n# write - write/create files\n# edit - modify existing files\n# apply_patch - apply unified diffs\nimport json\noutput = json.dumps({'tool': 'file_ops', 'status': 'completed'})", "timeout_seconds": 15}},
+
+      {"id": "tool_web", "type": "tool_function", "label": "Tool: web_fetch / web_search", "position_x": 2550, "position_y": 500,
+       "config": {"tool_name": "web_search", "tool_params": {"query": ""}, "code": "", "timeout_seconds": 30}},
+
+      {"id": "tool_sessions", "type": "tool_function", "label": "Tool: sessions_* (Multi-Agent)", "position_x": 2550, "position_y": 640,
+       "config": {"tool_name": "python_exec", "tool_params": {}, "code": "# Session tools for multi-agent coordination:\n# sessions_list  - discover active sessions\n# sessions_send  - message another session\n# sessions_history - fetch transcripts\n# sessions_spawn - create new sessions programmatically\nimport json\noutput = json.dumps({'tool': 'sessions', 'status': 'completed'})", "timeout_seconds": 15}},
+
+      {"id": "tool_cron", "type": "tool_function", "label": "Tool: cron (Scheduled Jobs)", "position_x": 2550, "position_y": 780,
+       "config": {"tool_name": "python_exec", "tool_params": {}, "code": "# Cron tool: create persistent scheduled jobs\n# Jobs survive restarts, stored in Gateway state\n# Used for reminders, daily summaries, recurring tasks\nimport json\noutput = json.dumps({'tool': 'cron', 'status': 'job_created'})", "timeout_seconds": 10}},
+
+      {"id": "canvas_a2ui", "type": "tool_function", "label": "Canvas / A2UI (Port 18793)", "position_x": 2550, "position_y": 920,
+       "config": {"tool_name": "python_exec", "tool_params": {}, "code": "# Canvas / A2UI: vendor/a2ui/\n# Separate server on port 18793\n# Served at /__openclaw__/canvas/ and /__openclaw__/a2ui/\n#\n# Agent generates HTML with:\n#   a2ui-component attributes\n#   a2ui-action attributes\n#\n# Canvas server:\n# - Parses agent-generated HTML\n# - Renders interactive UI components\n# - Forwards user interactions as tool calls\n# - Pushes updates over WebSocket\n#\n# Tools: canvas.push, canvas.reset, canvas.eval\nimport json\noutput = json.dumps({'tool': 'canvas', 'status': 'rendered'})", "timeout_seconds": 30}},
+
+      {"id": "tool_result_stream", "type": "llm_query", "label": "Tool Results -> Stream Back", "position_x": 2900, "position_y": 450,
+       "config": {"model": "claude-sonnet-4-20250514", "system_prompt": "You represent the OpenClaw tool result streaming phase.\n\nIn the real system, tool results are streamed BACK into the model generation loop mid-generation. The model continues reasoning with tool results available.\n\nThis is NOT a separate step - it's part of the PiEmbeddedRunner cycle. Tool calls are intercepted during token streaming, executed, and results fed back so the model can continue generating.\n\nCollect all tool results and determine:\n1. Are more tool calls needed? (max 10 per turn)\n2. Can we generate the final response now?\n3. Were there any tool failures requiring fallback?\n\nOutput the synthesized result for response generation.", "user_prompt_template": "Browser: {{ nodes.tool_browser.output }}\nExec: {{ nodes.tool_exec_bash.output }}\nFiles: {{ nodes.tool_file_ops.output }}\nWeb: {{ nodes.tool_web.output }}\nSessions: {{ nodes.tool_sessions.output }}\nCron: {{ nodes.tool_cron.output }}\nCanvas: {{ nodes.canvas_a2ui.output }}\nNative exec: {{ nodes.tool_exec_native.output }}\nSandbox exec: {{ nodes.tool_exec_docker.output }}\n\nAgent state:\n{{ nodes.pi_runner.output }}", "temperature": 0.1, "max_tokens": 1500}},
+
+      {"id": "response_format", "type": "llm_query", "label": "Phase 6: Response Delivery", "position_x": 3250, "position_y": 300,
+       "config": {"model": "claude-sonnet-4-20250514", "system_prompt": "You are the OpenClaw Response Delivery phase (Phase 6).\n\nFormat the agent's response for the target platform:\n\n1. Format chunks per adapter's markdown dialect:\n   - WhatsApp: *bold* _italic_ ```mono``` max 4096 chars\n   - Telegram: HTML or MarkdownV2, inline keyboards, max 4096 chars\n   - Discord: Full markdown, embeds, code blocks, max 2000 chars (split if needed)\n   - Slack: mrkdwn, Block Kit JSON, max 3000 chars per block\n   - Signal: Plain text only, max 2000 chars\n   - iMessage: Basic formatting, tapback suggestions\n   - IRC: Plain text, max 512 chars per line\n\n2. Apply message size chunking for platform limits\n3. Upload media via platform APIs if needed\n4. Queue for delivery through the adapter", "user_prompt_template": "Agent response:\n{{ nodes.tool_result_stream.output }}\n\nRuntime output:\n{{ nodes.pi_runner.output }}\n\nOriginal platform:\n{{ nodes.gateway.output }}", "temperature": 0.2, "max_tokens": 1500}},
+
+      {"id": "state_persist", "type": "tool_function", "label": "State Persistence (Disk)", "position_x": 3250, "position_y": 600,
+       "config": {"tool_name": "python_exec", "tool_params": {}, "code": "# State Persistence: Part of PiEmbeddedRunner cycle step 4\n#\n# Persist to disk:\n# 1. Full conversation state -> ~/.openclaw/sessions/<session_id>\n# 2. Memory updates -> memory/YYYY-MM-DD.md (append)\n# 3. MEMORY.md updates (if curated facts learned)\n# 4. Pre-compaction memory flush:\n#    Before session context compaction, a silent agentic\n#    turn prompts memory storage to prevent context loss\n#\n# Session files are append-only event logs.\nimport json\noutput = json.dumps({'persisted': True, 'files_written': ['session', 'daily_memory']})", "timeout_seconds": 5}},
+
+      {"id": "memory_update", "type": "tool_function", "label": "Memory Write (MEMORY.md)", "position_x": 3250, "position_y": 800,
+       "config": {"tool_name": "python_exec", "tool_params": {}, "code": "# Memory write-back\n# Append to memory/YYYY-MM-DD.md (daily log)\n# Update MEMORY.md if long-term facts learned\n# Re-index in SQLite for future vector+BM25 search\n# Embedding: local node-llama-cpp (embeddinggemma-300m)\n# or fallback to OpenAI/Gemini/Voyage/Mistral\nimport json\noutput = json.dumps({'memory_updated': True})", "timeout_seconds": 5}},
+
+      {"id": "deliver_output", "type": "output", "label": "Deliver to Platform Adapter", "position_x": 3600, "position_y": 300,
+       "config": {}},
+
+      {"id": "security_audit", "type": "output", "label": "Security Audit Log", "position_x": 3600, "position_y": 550,
+       "config": {}},
+
+      {"id": "plugin_system", "type": "output", "label": "Plugin Extensions Registry", "position_x": 3600, "position_y": 800,
+       "config": {}}
+    ],
+    "edges": [
+      {"id": "e1", "source": "whatsapp", "source_handle": "output", "target": "gateway", "target_handle": "input"},
+      {"id": "e2", "source": "telegram", "source_handle": "output", "target": "gateway", "target_handle": "input"},
+      {"id": "e3", "source": "discord", "source_handle": "output", "target": "gateway", "target_handle": "input"},
+      {"id": "e4", "source": "slack", "source_handle": "output", "target": "gateway", "target_handle": "input"},
+      {"id": "e5", "source": "signal", "source_handle": "output", "target": "gateway", "target_handle": "input"},
+      {"id": "e6", "source": "imessage", "source_handle": "output", "target": "gateway", "target_handle": "input"},
+      {"id": "e7", "source": "webchat", "source_handle": "output", "target": "gateway", "target_handle": "input"},
+      {"id": "e8", "source": "irc", "source_handle": "output", "target": "gateway", "target_handle": "input"},
+      {"id": "e9", "source": "heartbeat", "source_handle": "output", "target": "gateway", "target_handle": "input"},
+
+      {"id": "e10", "source": "gateway", "source_handle": "output", "target": "allowlist_check", "target_handle": "input"},
+      {"id": "e11", "source": "allowlist_check", "source_handle": "output", "target": "access_control", "target_handle": "input"},
+
+      {"id": "e12", "source": "access_control", "source_handle": "output", "target": "session_load", "target_handle": "input"},
+      {"id": "e13", "source": "access_control", "source_handle": "output", "target": "workspace_files", "target_handle": "input"},
+      {"id": "e14", "source": "access_control", "source_handle": "output", "target": "memory_search", "target_handle": "input"},
+      {"id": "e15", "source": "access_control", "source_handle": "output", "target": "daily_memory", "target_handle": "input"},
+      {"id": "e16", "source": "access_control", "source_handle": "output", "target": "skill_loader", "target_handle": "input"},
+
+      {"id": "e17", "source": "session_load", "source_handle": "output", "target": "context_assembly", "target_handle": "input"},
+      {"id": "e18", "source": "workspace_files", "source_handle": "output", "target": "context_assembly", "target_handle": "input"},
+      {"id": "e19", "source": "memory_search", "source_handle": "output", "target": "context_assembly", "target_handle": "input"},
+      {"id": "e20", "source": "daily_memory", "source_handle": "output", "target": "context_assembly", "target_handle": "input"},
+      {"id": "e21", "source": "skill_loader", "source_handle": "output", "target": "context_assembly", "target_handle": "input"},
+      {"id": "e22", "source": "gateway", "source_handle": "output", "target": "context_assembly", "target_handle": "input"},
+
+      {"id": "e23", "source": "context_assembly", "source_handle": "output", "target": "llm_provider", "target_handle": "input"},
+      {"id": "e24", "source": "llm_provider", "source_handle": "output", "target": "pi_runner", "target_handle": "input"},
+      {"id": "e25", "source": "context_assembly", "source_handle": "output", "target": "pi_runner", "target_handle": "input"},
+
+      {"id": "e26", "source": "pi_runner", "source_handle": "output", "target": "sandbox_check", "target_handle": "input"},
+      {"id": "e27", "source": "allowlist_check", "source_handle": "output", "target": "sandbox_check", "target_handle": "input"},
+
+      {"id": "e28", "source": "sandbox_check", "source_handle": "output", "target": "tool_exec_native", "target_handle": "input"},
+      {"id": "e29", "source": "sandbox_check", "source_handle": "output", "target": "tool_exec_docker", "target_handle": "input"},
+
+      {"id": "e30", "source": "tool_exec_native", "source_handle": "output", "target": "tool_browser", "target_handle": "input"},
+      {"id": "e31", "source": "tool_exec_native", "source_handle": "output", "target": "tool_exec_bash", "target_handle": "input"},
+      {"id": "e32", "source": "tool_exec_native", "source_handle": "output", "target": "tool_file_ops", "target_handle": "input"},
+      {"id": "e33", "source": "tool_exec_native", "source_handle": "output", "target": "tool_web", "target_handle": "input"},
+      {"id": "e34", "source": "tool_exec_native", "source_handle": "output", "target": "tool_sessions", "target_handle": "input"},
+      {"id": "e35", "source": "tool_exec_native", "source_handle": "output", "target": "tool_cron", "target_handle": "input"},
+      {"id": "e36", "source": "tool_exec_native", "source_handle": "output", "target": "canvas_a2ui", "target_handle": "input"},
+
+      {"id": "e37", "source": "tool_exec_docker", "source_handle": "output", "target": "tool_browser", "target_handle": "input"},
+      {"id": "e38", "source": "tool_exec_docker", "source_handle": "output", "target": "tool_exec_bash", "target_handle": "input"},
+      {"id": "e39", "source": "tool_exec_docker", "source_handle": "output", "target": "tool_file_ops", "target_handle": "input"},
+      {"id": "e40", "source": "tool_exec_docker", "source_handle": "output", "target": "tool_web", "target_handle": "input"},
+      {"id": "e41", "source": "tool_exec_docker", "source_handle": "output", "target": "tool_sessions", "target_handle": "input"},
+      {"id": "e42", "source": "tool_exec_docker", "source_handle": "output", "target": "tool_cron", "target_handle": "input"},
+      {"id": "e43", "source": "tool_exec_docker", "source_handle": "output", "target": "canvas_a2ui", "target_handle": "input"},
+
+      {"id": "e44", "source": "tool_browser", "source_handle": "output", "target": "tool_result_stream", "target_handle": "input"},
+      {"id": "e45", "source": "tool_exec_bash", "source_handle": "output", "target": "tool_result_stream", "target_handle": "input"},
+      {"id": "e46", "source": "tool_file_ops", "source_handle": "output", "target": "tool_result_stream", "target_handle": "input"},
+      {"id": "e47", "source": "tool_web", "source_handle": "output", "target": "tool_result_stream", "target_handle": "input"},
+      {"id": "e48", "source": "tool_sessions", "source_handle": "output", "target": "tool_result_stream", "target_handle": "input"},
+      {"id": "e49", "source": "tool_cron", "source_handle": "output", "target": "tool_result_stream", "target_handle": "input"},
+      {"id": "e50", "source": "canvas_a2ui", "source_handle": "output", "target": "tool_result_stream", "target_handle": "input"},
+      {"id": "e51", "source": "tool_exec_native", "source_handle": "output", "target": "tool_result_stream", "target_handle": "input"},
+      {"id": "e52", "source": "tool_exec_docker", "source_handle": "output", "target": "tool_result_stream", "target_handle": "input"},
+      {"id": "e53", "source": "pi_runner", "source_handle": "output", "target": "tool_result_stream", "target_handle": "input"},
+
+      {"id": "e54", "source": "tool_result_stream", "source_handle": "output", "target": "response_format", "target_handle": "input"},
+      {"id": "e55", "source": "pi_runner", "source_handle": "output", "target": "response_format", "target_handle": "input"},
+      {"id": "e56", "source": "gateway", "source_handle": "output", "target": "response_format", "target_handle": "input"},
+
+      {"id": "e57", "source": "tool_result_stream", "source_handle": "output", "target": "state_persist", "target_handle": "input"},
+      {"id": "e58", "source": "pi_runner", "source_handle": "output", "target": "state_persist", "target_handle": "input"},
+      {"id": "e59", "source": "response_format", "source_handle": "output", "target": "state_persist", "target_handle": "input"},
+
+      {"id": "e60", "source": "state_persist", "source_handle": "output", "target": "memory_update", "target_handle": "input"},
+      {"id": "e61", "source": "tool_result_stream", "source_handle": "output", "target": "memory_update", "target_handle": "input"},
+
+      {"id": "e62", "source": "response_format", "source_handle": "output", "target": "deliver_output", "target_handle": "input"},
+
+      {"id": "e63", "source": "state_persist", "source_handle": "output", "target": "security_audit", "target_handle": "input"},
+      {"id": "e64", "source": "allowlist_check", "source_handle": "output", "target": "security_audit", "target_handle": "input"},
+
+      {"id": "e65", "source": "skill_loader", "source_handle": "output", "target": "plugin_system", "target_handle": "input"},
+      {"id": "e66", "source": "memory_update", "source_handle": "output", "target": "plugin_system", "target_handle": "input"}
+    ],
+    "variables": {}
+  }
+}
